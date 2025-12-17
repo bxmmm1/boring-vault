@@ -712,6 +712,166 @@ contract AccountantWithYieldStreamingDepositWithdrawTest is Test, MerkleTreeHelp
         assertLe(assetsOut, secondDepositAmount, "Second depositor should not profit");
     }
 
+    // ========================= PRECISION TESTS ===============================
+
+    function testAnnualYieldLossDueToSnapping() external {
+        // This test simulates a 1-year yield streaming period to demonstrate
+        // significant yield loss due to "snapping" when using the broken logic.
+        // It's designed to FAIL with the fixed logic (showing no loss)
+        // and PASS (show massive loss) if the bug were present.
+        // Since we want the test suite to pass with the FIX, we will assert that we DO NOT lose yield.
+
+        ERC20 usdc = USDC;
+
+        // 1. Setup: 10M USDC TVL
+        uint256 tvl = 10_000_000e6;
+        deal(address(usdc), address(this), tvl);
+        usdc.approve(address(vaultUSDC.vault), tvl);
+        vaultUSDC.teller.deposit(usdc, tvl, 0, referrer);
+
+        // 2. Simulation Parameters
+        // We use a small yield to expose the "0.5 wei per update" snapping loss.
+        // If yield is large, the loss is negligible percentage-wise.
+        // Let's use 10,000 wei total yield for the day (~1.5 wei per block).
+        // Expected Loss (Unfixed): ~0.5 wei * 7200 = 3600 wei. (~36% loss!)
+        // Expected Loss (Fixed): ~0.
+        
+        uint256 oneDayYield = 10_000;
+        uint256 blocksPerDay = 7200; // 12 sec blocks
+        
+        deal(address(usdc), address(vaultUSDC.vault), tvl + oneDayYield);
+        
+        // Vest the yield over 1 day
+        vaultUSDC.accountant.vestYield(oneDayYield, 1 days);
+        
+        // 4. Run the simulation: Update every block (12 seconds)
+        // We track lastVirtualSharePrice (RAY precision) because the change is too small
+        // to show up in getRate() (Asset precision) for this micro-yield scenario.
+        uint256 startPrice = vaultUSDC.accountant.lastVirtualSharePrice();
+        
+        for(uint i=0; i < blocksPerDay; i++) {
+            vm.warp(block.timestamp + 12);
+            vaultUSDC.accountant.updateExchangeRate();
+        }
+        
+        uint256 endPrice = vaultUSDC.accountant.lastVirtualSharePrice();
+        
+        uint256 actualPriceDelta = endPrice - startPrice;
+        
+        // Calculate expected price delta in RAY
+        // Yield * RAY / Shares
+        // 10000 * 1e27 / (10_000_000e6 + 7) approx 1e24
+        // We just compare relative to the start price logic
+        
+        // With 36% loss, the delta will be significantly lower.
+        // We assert that we captured at least 90% of the yield.
+        
+        uint256 expectedDelta = oneDayYield * 1e27 / tvl;
+        // Allow 1% error for fixed version rounding
+        uint256 minExpectedDelta = expectedDelta * 99 / 100;
+        
+        assertGt(actualPriceDelta, minExpectedDelta, "Lost significant yield due to snapping!");
+    }
+
+    function testUserYieldLossRealized() external {
+        // This test demonstrates the impact on a user with realistic 3-5% APY.
+        // 1. User deposits.
+        // 2. Yield is streamed (and lost to snapping).
+        // 3. User withdraws.
+        // Result: User receives less than expected.
+
+        ERC20 usdc = USDC;
+        
+        // 1. Setup: 10M USDC TVL
+        uint256 tvl = 10_000_000e6;
+        deal(address(usdc), address(this), tvl);
+        usdc.approve(address(vaultUSDC.vault), tvl);
+        vaultUSDC.teller.deposit(usdc, tvl, 0, referrer);
+        
+        // 2. Setup Victim User - DIRECT MINT to avoid deposit rounding noise
+        // We want to isolate the "Yield Snapping" effect from "Deposit Rounding" effect.
+        // So we mint exact shares to the user and add exact assets to the vault.
+        address victim = address(0xBEEF);
+        uint256 victimDeposit = 100_000e6; // 100k USDC
+        
+        // Give user shares directly (1:1 for simplicity in tracking)
+        // We need to ensure the vault has the backing assets so we don't dilute others.
+        deal(address(vaultUSDC.vault), victim, victimDeposit);
+        deal(address(usdc), address(vaultUSDC.vault), tvl + victimDeposit);
+        
+        // Update total supply tracking in accountant? 
+        // No, accountant reads totalSupply() from vault dynamically.
+        // But we need to make sure the price doesn't jump.
+        // Previous Price: (10M + 7) / 10M.
+        // We added 100k Assets and 100k Shares.
+        // New Price: (10.1M + 7) / 10.1M. 
+        // This is fine, it's a valid state.
+
+        // 3. Vest Yield - Realistic 4% APY (middle of 3-5% range)
+        // 4% APY = 0.04 per year
+        // Daily yield = 10,000,000 USDC * (0.04 / 365) = ~1,095.89 USDC per day
+        // In smallest units (USDC has 6 decimals): 1,095.89 * 1e6 = 1,095,890,000
+        uint256 apyBps = 400; // 4% in basis points
+        uint256 oneDayYield = (tvl * apyBps) / (365 * 10_000); // Daily yield from APY
+        uint256 blocksPerDay = 7200; // 12 second blocks
+        
+        // With realistic yield amounts, snapping loss is smaller percentage-wise but still measurable
+        // Each update processes ~152 USDC (1,095.89 / 7200 blocks)
+        // Snapping loss per update: ~0.5 wei (same as before, but now it's a tiny % of larger yield)
+        // Total loss: ~0.5 wei * 7200 = ~3,600 wei = 0.0036 USDC
+        // Percentage loss: ~0.0003% (negligible but still detectable)
+        
+        deal(address(usdc), address(vaultUSDC.vault), tvl + victimDeposit + oneDayYield);
+        vaultUSDC.accountant.vestYield(oneDayYield, 1 days);
+        
+        // 4. Run Simulation - Update every block (12 seconds)
+        for(uint i=0; i<blocksPerDay; i++) {
+            vm.warp(block.timestamp + 12);
+            vaultUSDC.accountant.updateExchangeRate();
+        }
+        
+        // 5. User Withdraws
+        vm.startPrank(victim);
+        // Withdraw all shares (which is exactly victimDeposit amount)
+        uint256 assetsReceived = vaultUSDC.teller.withdraw(usdc, victimDeposit, 0, victim);
+        vm.stopPrank();
+        
+        // 6. Analysis
+        // Total Pool Yield: ~1,095.89 USDC (4% APY daily)
+        // User Share: ~0.99% (100k / 10.1M)
+        // Expected Yield for User: ~10.85 USDC = 10,850,000 smallest units
+        
+        // With realistic yields, snapping loss is tiny but still measurable:
+        // - Fixed: User gets ~10.85 USDC (10,850,000 smallest units)
+        // - Unfixed: User gets slightly less due to accumulated rounding errors
+        
+        int256 actualYield = int256(assetsReceived) - int256(victimDeposit);
+        
+        console.log("User Deposit:", victimDeposit);
+        console.log("Assets Received:", assetsReceived);
+        console.log("Yield Received (smallest units):");
+        console.logInt(actualYield);
+
+        // We assert that the user MADE MONEY (Positive Yield).
+        // With direct minting, there is no deposit fee, so any > 0 is profit.
+        // However, `redeem` might still have rounding?
+        // Redeem: Assets = Shares * Price.
+        // Shares = 100k. Price > 1.0.
+        // Assets > 100k.
+        
+        // So actualYield MUST be positive in both cases (unless Price < 1.0 which is impossible here).
+        // The difference is HOW positive.
+        
+        // With 4% APY, user should receive ~10.85 USDC = 10,850,000 smallest units
+        // We assert that we captured > 99.9% of expected yield (allowing for tiny rounding)
+        // This is much more lenient than the micro-yield test because the loss is now a tiny % of total
+        uint256 expectedYield = (oneDayYield * victimDeposit) / (tvl + victimDeposit);
+        uint256 minExpectedYield = expectedYield * 9990 / 10_000; // 99.9% of expected
+        
+        assertGt(actualYield, int256(minExpectedYield), "User yield is too low (Snapping Loss detected!)");
+    }
+
+
     // ========================================= HELPER FUNCTIONS =========================================
     
     function _startFork(string memory rpcKey, uint256 blockNumber) internal returns (uint256 forkId) {

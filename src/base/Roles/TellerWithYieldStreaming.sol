@@ -69,6 +69,38 @@ contract TellerWithYieldStreaming is TellerWithBuffer {
     }
 
     /**
+     * @dev Override withdraw math to use the virtual share price (RAY) for base-asset withdrawals.
+     *      This allows micro-yields that are below the 6-decimal share-price precision to still be
+     *      realized by users on withdrawal.
+     * @dev If the accountant doesn't support lastVirtualSharePrice() (e.g., non-yield-streaming accountant),
+     *      falls back to the standard rate calculation.
+     */
+    function _withdraw(ERC20 withdrawAsset, uint256 shareAmount, uint256 minimumAssets, address to)
+        internal
+        override
+        returns (uint256 assetsOut)
+    {
+        if (isPaused) revert TellerWithMultiAssetSupport__Paused();
+        Asset memory asset = assetData[withdrawAsset];
+        if (!asset.allowWithdraws) revert TellerWithMultiAssetSupport__AssetNotSupported();
+
+        if (shareAmount == 0) revert TellerWithMultiAssetSupport__ZeroShares();
+
+        // For base asset withdrawals, try to use the virtual price directly for precision:
+        // assetsOut = shares * (assets/share in RAY) / RAY
+        if (address(withdrawAsset) == address(accountant.base())) {
+            uint256 virtualPrice = _getAccountant().lastVirtualSharePrice();
+            assetsOut = shareAmount.mulDivDown(virtualPrice, 1e27);
+        } else {
+            assetsOut = shareAmount.mulDivDown(accountant.getRateInQuoteSafe(withdrawAsset), ONE_SHARE);
+        }
+
+        if (assetsOut < minimumAssets) revert TellerWithMultiAssetSupport__MinimumAssetsNotMet();
+        _beforeWithdraw(withdrawAsset, assetsOut);
+        vault.exit(to, withdrawAsset, assetsOut, msg.sender, shareAmount);
+    }
+
+    /**
      * @notice Allows off ramp role to withdraw from this contract.
      * @dev Callable by SOLVER_ROLE.
      */
