@@ -146,7 +146,7 @@ contract ArcticArchitectureLens {
      * @return time The unlock time for the user's shares.
      */
     function userUnlockTime(address account, TellerWithMultiAssetSupport teller) external view returns (uint256 time) {
-        (,,,, time) = teller.beforeTransferData(account);
+        (,,, time) = teller.beforeTransferData(account);
     }
 
     /**
@@ -157,6 +157,7 @@ contract ArcticArchitectureLens {
     }
 
     /**
+     * @notice Returns the withdraw asset configuration for a given asset in the queue.
      */
     function getWithdrawAsset(address asset, BoringOnChainQueue queue)
         public
@@ -302,7 +303,7 @@ contract ArcticArchitectureLens {
         if (shareAmount == 0) res.noShares = true;
 
         // Check if user's shares are locked
-        (,,,, uint256 shareUnlockTime) = teller.beforeTransferData(account);
+        (,,, uint64 shareUnlockTime) = teller.beforeTransferData(account);
         if (shareUnlockTime > block.timestamp) res.sharesLocked = true;
 
         // Calculate expected assets out

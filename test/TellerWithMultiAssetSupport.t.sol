@@ -6,7 +6,13 @@ pragma solidity 0.8.21;
 
 import {MainnetAddresses} from "test/resources/MainnetAddresses.sol";
 import {BoringVault} from "src/base/BoringVault.sol";
-import {TellerWithMultiAssetSupport} from "src/base/Roles/TellerWithMultiAssetSupport.sol";
+import {
+    TellerWithMultiAssetSupport,
+    DepositParams,
+    ComplianceData,
+    PermitData
+} from "src/base/Roles/TellerWithMultiAssetSupport.sol";
+import {TellerWithMultiAssetSupportLib} from "src/base/Roles/TellerWithMultiAssetSupportLib.sol";
 import {AccountantWithRateProviders} from "src/base/Roles/AccountantWithRateProviders.sol";
 import {SafeTransferLib} from "@solmate/utils/SafeTransferLib.sol";
 import {FixedPointMathLib} from "@solmate/utils/FixedPointMathLib.sol";
@@ -18,6 +24,7 @@ import {AtomicSolverV3, AtomicQueue} from "src/archive/atomic-queue/AtomicSolver
 import {MerkleTreeHelper} from "test/resources/MerkleTreeHelper/MerkleTreeHelper.sol";
 
 import {Test, stdStorage, StdStorage, stdError, console} from "@forge-std/Test.sol";
+import {MessageHashUtils} from "@openzeppelin-contracts-5.3.0/utils/cryptography/MessageHashUtils.sol";
 
 contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
     using SafeTransferLib for ERC20;
@@ -142,11 +149,11 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
 
         WETH.safeApprove(address(boringVault), wETH_amount);
         EETH.safeApprove(address(boringVault), eETH_amount);
-        uint256 shares0 = teller.deposit(WETH, wETH_amount, 0, referrer);
+        uint256 shares0 = teller.deposit(DepositParams(WETH, wETH_amount, 0, address(0)), referrer, ComplianceData(0, ""));
         uint256 firstDepositTimestamp = block.timestamp;
         // Skip 1 days to finalize first deposit.
         skip(1 days + 1);
-        uint256 shares1 = teller.deposit(EETH, eETH_amount, 0, referrer);
+        uint256 shares1 = teller.deposit(DepositParams(EETH, eETH_amount, 0, address(0)), referrer, ComplianceData(0, ""));
         uint256 secondDepositTimestamp = block.timestamp;
 
         // Even if setShareLockPeriod is set to 2 days, first deposit is still not revertable.
@@ -156,16 +163,22 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
         vm.expectRevert(
             abi.encodeWithSelector(TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__SharesAreUnLocked.selector)
         );
-        teller.refundDeposit(1, address(this), address(WETH), wETH_amount, shares0, firstDepositTimestamp, 1 days, referrer);
+        teller.refundDeposit(
+            1, address(this), address(WETH), wETH_amount, shares0, firstDepositTimestamp, 1 days, referrer
+        );
 
         // However the second deposit is still revertable.
-        teller.refundDeposit(2, address(this), address(EETH), eETH_amount, shares1, secondDepositTimestamp, 1 days, referrer);
+        teller.refundDeposit(
+            2, address(this), address(EETH), eETH_amount, shares1, secondDepositTimestamp, 1 days, referrer
+        );
 
         // Calling revert deposit again should revert.
         vm.expectRevert(
             abi.encodeWithSelector(TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__BadDepositHash.selector)
         );
-        teller.refundDeposit(2, address(this), address(EETH), eETH_amount, shares1, secondDepositTimestamp, 1 days, referrer);
+        teller.refundDeposit(
+            2, address(this), address(EETH), eETH_amount, shares1, secondDepositTimestamp, 1 days, referrer
+        );
     }
 
     function testUserDepositPeggedAssets(uint256 amount) external {
@@ -182,9 +195,9 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
 
         uint96 currentNonce = teller.depositNonce();
 
-        teller.deposit(WETH, wETH_amount, 0, referrer);
+        teller.deposit(DepositParams(WETH, wETH_amount, 0, address(0)), referrer, ComplianceData(0, ""));
         assertEq(teller.depositNonce(), currentNonce + 1, "Deposit nonce should have increased by 1");
-        teller.deposit(EETH, eETH_amount, 0, referrer);
+        teller.deposit(DepositParams(EETH, eETH_amount, 0, address(0)), referrer, ComplianceData(0, ""));
         assertEq(teller.depositNonce(), currentNonce + 2, "Deposit nonce should have increased by 2");
         assertEq(teller.depositNonce(), 2, "Deposit nonce should be 2");
 
@@ -201,7 +214,7 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
 
         WEETH.safeApprove(address(boringVault), weETH_amount);
 
-        teller.deposit(WEETH, weETH_amount, 0, referrer);
+        teller.deposit(DepositParams(WEETH, weETH_amount, 0, address(0)), referrer, ComplianceData(0, ""));
 
         uint256 expected_shares = amount;
 
@@ -215,9 +228,24 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
 
         deal(address(this), 2 * amount);
 
-        teller.deposit{value: amount}(ERC20(NATIVE), 0, 0, referrer);
+        teller.deposit{value: amount}(DepositParams(ERC20(NATIVE), 0, 0, address(0)), referrer, ComplianceData(0, ""));
 
         assertEq(boringVault.balanceOf(address(this)), amount, "Should have received expected shares");
+    }
+
+    function testDepositWithPermitNativeReverts(uint256 amount) external {
+        amount = bound(amount, 0.0001e18, 10_000e18);
+
+        // depositWithPermit is not payable so native ETH cannot be forwarded.
+        // Calling it with the NATIVE sentinel address reverts because permit()
+        // targets a non-contract address.
+        vm.expectRevert();
+        teller.depositWithPermit(
+            DepositParams(NATIVE_ERC20, amount, 0, address(0)),
+            PermitData(block.timestamp, 0, bytes32(0), bytes32(0)),
+            referrer,
+            ComplianceData(0, "")
+        );
     }
 
     function testUserPermitDeposit(uint256 amount) external {
@@ -248,7 +276,9 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(userKey, digest);
 
         vm.startPrank(user);
-        teller.depositWithPermit(WEETH, weETH_amount, 0, block.timestamp, v, r, s, referrer);
+        teller.depositWithPermit(
+            DepositParams(WEETH, weETH_amount, 0, address(0)), PermitData(block.timestamp, v, r, s), referrer, ComplianceData(0, "")
+        );
         vm.stopPrank();
 
         // and if user supplied wrong permit data, deposit will fail.
@@ -276,7 +306,9 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
                 TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__PermitFailedAndAllowanceTooLow.selector
             )
         );
-        teller.depositWithPermit(WEETH, weETH_amount, 0, block.timestamp, v, r, s, referrer);
+        teller.depositWithPermit(
+            DepositParams(WEETH, weETH_amount, 0, address(0)), PermitData(block.timestamp, v, r, s), referrer, ComplianceData(0, "")
+        );
         vm.stopPrank();
     }
 
@@ -315,7 +347,9 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
 
         // Users TX is still successful.
         vm.startPrank(user);
-        teller.depositWithPermit(WEETH, weETH_amount, 0, block.timestamp, v, r, s, referrer);
+        teller.depositWithPermit(
+            DepositParams(WEETH, weETH_amount, 0, address(0)), PermitData(block.timestamp, v, r, s), referrer, ComplianceData(0, "")
+        );
         vm.stopPrank();
 
         assertTrue(boringVault.balanceOf(user) > 0, "Should have received shares");
@@ -385,14 +419,11 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
         vm.startPrank(user);
         WETH.safeApprove(address(boringVault), wETH_amount);
 
-        uint256 shares = teller.deposit(WETH, wETH_amount, 0, referrer);
+        uint256 shares = teller.deposit(DepositParams(WETH, wETH_amount, 0, address(0)), referrer, ComplianceData(0, ""));
 
         // Share lock period is not set, so user can submit withdraw request immediately.
         AtomicQueue.AtomicRequest memory req = AtomicQueue.AtomicRequest({
-            deadline: uint64(block.timestamp + 1 days),
-            atomicPrice: 1e18,
-            offerAmount: uint96(shares),
-            inSolve: false
+            deadline: uint64(block.timestamp + 1 days), atomicPrice: 1e18, offerAmount: uint96(shares), inSolve: false
         });
         boringVault.approve(address(atomicQueue), shares);
         atomicQueue.updateAtomicRequest(boringVault, WETH, req);
@@ -557,7 +588,7 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
         WETH.approve(address(boringVault), depositAmount);
 
         uint256 shareDelta = boringVault.balanceOf(address(this));
-        uint256 sharesOut = teller.deposit(WETH, depositAmount, 0, referrer);
+        uint256 sharesOut = teller.deposit(DepositParams(WETH, depositAmount, 0, address(0)), referrer, ComplianceData(0, ""));
         shareDelta = boringVault.balanceOf(address(this)) - shareDelta;
 
         // WETH is 1:1 with share price, so shares out should equal depositAmount - sharePremium
@@ -577,7 +608,8 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
         deal(address(this), depositAmount);
 
         uint256 shareDelta = boringVault.balanceOf(address(this));
-        uint256 sharesOut = teller.deposit{value: depositAmount}(ERC20(NATIVE), 0, 0, referrer);
+        uint256 sharesOut =
+            teller.deposit{value: depositAmount}(DepositParams(ERC20(NATIVE), 0, 0, address(0)), referrer, ComplianceData(0, ""));
         shareDelta = boringVault.balanceOf(address(this)) - shareDelta;
 
         // ETH is 1:1 with share price, so shares out should equal depositAmount - sharePremium
@@ -600,7 +632,7 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
                 )
             )
         );
-        teller.deposit(WETH, 0, 0, referrer);
+        teller.deposit(DepositParams(WETH, 0, 0, address(0)), referrer, ComplianceData(0, ""));
 
         // Allow deposits
         teller.updateAssetData(WETH, true, false, 0);
@@ -608,7 +640,7 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
         vm.expectRevert(
             bytes(abi.encodeWithSelector(TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__ZeroAssets.selector))
         );
-        teller.deposit(WETH, 0, 0, referrer);
+        teller.deposit(DepositParams(WETH, 0, 0, address(0)), referrer, ComplianceData(0, ""));
 
         // Stop deposits.
         teller.updateAssetData(WETH, false, false, 0);
@@ -620,7 +652,9 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
                 )
             )
         );
-        teller.depositWithPermit(WETH, 0, 0, 0, 0, bytes32(0), bytes32(0), referrer);
+        teller.depositWithPermit(
+            DepositParams(WETH, 0, 0, address(0)), PermitData(0, 0, bytes32(0), bytes32(0)), referrer, ComplianceData(0, "")
+        );
 
         // Allow deposits
         teller.updateAssetData(WETH, true, false, 0);
@@ -628,7 +662,9 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
         vm.expectRevert(
             bytes(abi.encodeWithSelector(TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__ZeroAssets.selector))
         );
-        teller.depositWithPermit(WETH, 0, 0, 0, 0, bytes32(0), bytes32(0), referrer);
+        teller.depositWithPermit(
+            DepositParams(WETH, 0, 0, address(0)), PermitData(0, 0, bytes32(0), bytes32(0)), referrer, ComplianceData(0, "")
+        );
 
         // Stop deposits.
         teller.updateAssetData(WETH, false, false, 0);
@@ -697,41 +733,61 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
         // can deposit multiple times in a row without share lock blocking
         deal(address(WETH), address(this), 1e18);
         WETH.safeApprove(address(boringVault), 1e18);
-        teller.deposit(WETH, 0.1e18, 0, referrer);
+        teller.deposit(DepositParams(WETH, 0.1e18, 0, address(0)), referrer, ComplianceData(0, ""));
         skip(100);
-        teller.deposit(WETH, 0.1e18, 0, referrer);
+        teller.deposit(DepositParams(WETH, 0.1e18, 0, address(0)), referrer, ComplianceData(0, ""));
     }
 
     function testDepositRevertsWhenDenyFrom() external {
         teller.denyFrom(address(this));
         vm.expectRevert(
-            abi.encodeWithSelector(TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__TransferDenied.selector, address(this), address(this), address(this))
+            abi.encodeWithSelector(
+                TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__TransferDenied.selector,
+                address(this),
+                address(this),
+                address(this)
+            )
         );
-        teller.deposit(WETH, 1e18, 0, referrer);
+        teller.deposit(DepositParams(WETH, 1e18, 0, address(0)), referrer, ComplianceData(0, ""));
     }
 
     function testDepositRevertsWhenDenyTo() external {
         teller.denyTo(address(this));
         vm.expectRevert(
-            abi.encodeWithSelector(TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__TransferDenied.selector, address(this), address(this), address(this))
+            abi.encodeWithSelector(
+                TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__TransferDenied.selector,
+                address(this),
+                address(this),
+                address(this)
+            )
         );
-        teller.deposit(WETH, 1e18, 0, referrer);
+        teller.deposit(DepositParams(WETH, 1e18, 0, address(0)), referrer, ComplianceData(0, ""));
     }
 
     function testDepositRevertsWhenDenyOperator() external {
         teller.denyOperator(address(this));
         vm.expectRevert(
-            abi.encodeWithSelector(TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__TransferDenied.selector, address(this), address(this), address(this))
+            abi.encodeWithSelector(
+                TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__TransferDenied.selector,
+                address(this),
+                address(this),
+                address(this)
+            )
         );
-        teller.deposit(WETH, 1e18, 0, referrer);
+        teller.deposit(DepositParams(WETH, 1e18, 0, address(0)), referrer, ComplianceData(0, ""));
     }
 
     function testDepositRevertsWhenDenyAll() external {
         teller.denyAll(address(this));
         vm.expectRevert(
-            abi.encodeWithSelector(TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__TransferDenied.selector, address(this), address(this), address(this))
+            abi.encodeWithSelector(
+                TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__TransferDenied.selector,
+                address(this),
+                address(this),
+                address(this)
+            )
         );
-        teller.deposit(WETH, 1e18, 0, referrer);
+        teller.deposit(DepositParams(WETH, 1e18, 0, address(0)), referrer, ComplianceData(0, ""));
     }
 
     function testReverts() external {
@@ -741,12 +797,14 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
         vm.expectRevert(
             abi.encodeWithSelector(TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__Paused.selector)
         );
-        teller.deposit(WETH, 0, 0, referrer);
+        teller.deposit(DepositParams(WETH, 0, 0, address(0)), referrer, ComplianceData(0, ""));
 
         vm.expectRevert(
             abi.encodeWithSelector(TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__Paused.selector)
         );
-        teller.depositWithPermit(WETH, 0, 0, 0, 0, bytes32(0), bytes32(0), referrer);
+        teller.depositWithPermit(
+            DepositParams(WETH, 0, 0, address(0)), PermitData(0, 0, bytes32(0), bytes32(0)), referrer, ComplianceData(0, "")
+        );
 
         teller.unpause();
 
@@ -755,39 +813,39 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
         vm.expectRevert(
             abi.encodeWithSelector(TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__AssetNotSupported.selector)
         );
-        teller.deposit(WETH, 0, 0, referrer);
+        teller.deposit(DepositParams(WETH, 0, 0, address(0)), referrer, ComplianceData(0, ""));
 
         teller.updateAssetData(WETH, true, true, 0);
 
         vm.expectRevert(
             abi.encodeWithSelector(TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__ZeroAssets.selector)
         );
-        teller.deposit(WETH, 0, 0, referrer);
+        teller.deposit(DepositParams(WETH, 0, 0, address(0)), referrer, ComplianceData(0, ""));
 
         vm.expectRevert(
             abi.encodeWithSelector(TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__DualDeposit.selector)
         );
-        teller.deposit{value: 1}(WETH, 1, 0, referrer);
+        teller.deposit{value: 1}(DepositParams(WETH, 1, 0, address(0)), referrer, ComplianceData(0, ""));
 
         vm.expectRevert(
             abi.encodeWithSelector(TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__MinimumMintNotMet.selector)
         );
-        teller.deposit(WETH, 1, type(uint256).max, referrer);
+        teller.deposit(DepositParams(WETH, 1, type(uint256).max, address(0)), referrer, ComplianceData(0, ""));
 
         vm.expectRevert(
             abi.encodeWithSelector(TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__ZeroAssets.selector)
         );
-        teller.deposit(NATIVE_ERC20, 0, 0, referrer);
+        teller.deposit(DepositParams(NATIVE_ERC20, 0, 0, address(0)), referrer, ComplianceData(0, ""));
 
         vm.expectRevert(
             abi.encodeWithSelector(TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__MinimumMintNotMet.selector)
         );
-        teller.deposit{value: 1}(NATIVE_ERC20, 1, type(uint256).max, referrer);
+        teller.deposit{value: 1}(DepositParams(NATIVE_ERC20, 1, type(uint256).max, address(0)), referrer, ComplianceData(0, ""));
 
         // updateAssetData revert
         vm.expectRevert(
             abi.encodeWithSelector(
-                TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__SharePremiumTooLarge.selector
+                TellerWithMultiAssetSupportLib.TellerWithMultiAssetSupport__SharePremiumTooLarge.selector
             )
         );
         teller.updateAssetData(WETH, true, true, 1_001);
@@ -834,7 +892,7 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
         deal(address(WETH), user, wETH_amount);
         WETH.safeApprove(address(boringVault), wETH_amount);
 
-        teller.deposit(WETH, wETH_amount, 0, referrer);
+        teller.deposit(DepositParams(WETH, wETH_amount, 0, address(0)), referrer, ComplianceData(0, ""));
 
         // Trying to transfer shares should revert.
         vm.expectRevert(
@@ -855,52 +913,27 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
         vm.prank(user);
         boringVault.transfer(address(this), 1);
 
-        // Test permissioned transfer mode
-        teller.setPermissionedTransfers(true);
-
-        vm.prank(user);
+        teller.setDepositCap(100e18);
+        wETH_amount = 101e18;
         vm.expectRevert(
-            abi.encodeWithSelector(TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__TransferDenied.selector, user, address(this), user)
+            abi.encodeWithSelector(TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__DepositExceedsCap.selector)
         );
-        boringVault.transfer(address(this), 1);
-
-        teller.allowPermissionedOperator(user);
-        vm.prank(user);
-        boringVault.transfer(address(this), 1); // now succeeds
-
-        teller.denyPermissionedOperator(user);
-        vm.prank(user);
-        vm.expectRevert(
-            abi.encodeWithSelector(TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__TransferDenied.selector, user, address(this), user)
-        );
-        boringVault.transfer(address(this), 1); // now fails
-
-        teller.setPermissionedTransfers(false);
-        vm.prank(user);
-        boringVault.transfer(address(this), 1); // now succeeds again
-
-        
-        teller.setDepositCap(100e18); 
-        wETH_amount = 101e18; 
-        vm.expectRevert(
-            abi.encodeWithSelector(TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__DepositExceedsCap.selector) 
-        );
-        teller.deposit(WETH, wETH_amount, 0, referrer);
+        teller.deposit(DepositParams(WETH, wETH_amount, 0, address(0)), referrer, ComplianceData(0, ""));
 
         //now succeeds
-        teller.setDepositCap(1000e18); 
+        teller.setDepositCap(1000e18);
 
-        deal(address(WETH), user, 1000e18); 
-        wETH_amount = 998e18; 
-        vm.startPrank(user); 
-        WETH.approve(address(boringVault), type(uint256).max); 
-        teller.deposit(WETH, wETH_amount, 0, referrer);
-        
+        deal(address(WETH), user, 1000e18);
+        wETH_amount = 998e18;
+        vm.startPrank(user);
+        WETH.approve(address(boringVault), type(uint256).max);
+        teller.deposit(DepositParams(WETH, wETH_amount, 0, address(0)), referrer, ComplianceData(0, ""));
+
         //now we add more than deposit cap
         vm.expectRevert(
-            abi.encodeWithSelector(TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__DepositExceedsCap.selector) 
+            abi.encodeWithSelector(TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__DepositExceedsCap.selector)
         );
-        teller.deposit(WETH, 2e18, 0, referrer);
+        teller.deposit(DepositParams(WETH, 2e18, 0, address(0)), referrer, ComplianceData(0, ""));
     }
 
     // ========================================= HELPER FUNCTIONS =========================================
@@ -913,7 +946,7 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
     function depositAndTransfer(ERC20 asset, uint256 depositAmount, address to, bool expectRevert) public {
         deal(address(asset), address(this), depositAmount);
         asset.approve(address(boringVault), depositAmount);
-        uint256 shares = teller.deposit(asset, depositAmount, 0, referrer);
+        uint256 shares = teller.deposit(DepositParams(asset, depositAmount, 0, address(0)), referrer, ComplianceData(0, ""));
         if (expectRevert) {
             vm.expectRevert(
                 bytes(
@@ -939,7 +972,10 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
         address indexed referralAddress
     );
 
-    function testDepositEmitsReadableReferralEvent() external{
+    event ComplianceSignerSet(address indexed signer);
+    event ComplianceWindowSet(uint96 window);
+
+    function testDepositEmitsReadableReferralEvent() external {
         uint256 amount = 1e18;
 
         uint256 wETH_amount = amount;
@@ -947,16 +983,210 @@ contract TellerWithMultiAssetSupportTest is Test, MerkleTreeHelper {
 
         WETH.safeApprove(address(boringVault), wETH_amount);
         vm.expectEmit();
-        emit Deposit(
-            1,
-            address(this),
-            address(WETH),
-            wETH_amount,
-            wETH_amount,
-            block.timestamp,
-            0,
-            referrer
+        emit Deposit(1, address(this), address(WETH), wETH_amount, wETH_amount, block.timestamp, 0, referrer);
+        teller.deposit(DepositParams(WETH, wETH_amount, 0, address(0)), referrer, ComplianceData(0, ""));
+    }
+
+    // ======================================= COMPLIANCE TESTS =======================================
+
+    function testSetComplianceSigner() external {
+        uint256 signerKey = 0xBEEF;
+        address signer = vm.addr(signerKey);
+
+        vm.expectEmit();
+        emit ComplianceSignerSet(signer);
+        teller.setComplianceSigner(signer);
+
+        assertEq(teller.complianceSigner(), signer, "Compliance signer should be set");
+    }
+
+    function testSetComplianceWindow() external {
+        uint96 window = 1 hours;
+
+        vm.expectEmit();
+        emit ComplianceWindowSet(window);
+        teller.setComplianceWindow(window);
+
+        assertEq(teller.complianceWindow(), window, "Compliance window should be set");
+    }
+
+    function testDepositWithComplianceSignature() external {
+        uint256 signerKey = 0xBEEF;
+        address signer = vm.addr(signerKey);
+        teller.setComplianceSigner(signer);
+
+        uint256 depositAmount = 1e18;
+        deal(address(WETH), address(this), depositAmount);
+        WETH.safeApprove(address(boringVault), depositAmount);
+
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes32 messageHash = keccak256(
+            abi.encode(address(teller), block.chainid, address(this), address(WETH), depositAmount, deadline)
         );
-        teller.deposit(WETH, wETH_amount, 0, referrer);
+        bytes32 ethSignedHash = MessageHashUtils.toEthSignedMessageHash(messageHash);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(signerKey, ethSignedHash);
+        bytes memory signature = abi.encodePacked(r, s, v);
+
+        uint256 shares =
+            teller.deposit(DepositParams(WETH, depositAmount, 0, address(0)), referrer, ComplianceData(deadline, signature));
+
+        assertEq(shares, depositAmount, "Should have received expected shares");
+        assertTrue(teller.usedComplianceSignatures(messageHash), "Compliance signature should be marked as used");
+    }
+
+    function testComplianceSignatureReplayReverts() external {
+        uint256 signerKey = 0xBEEF;
+        address signer = vm.addr(signerKey);
+        teller.setComplianceSigner(signer);
+
+        uint256 depositAmount = 1e18;
+        deal(address(WETH), address(this), 2 * depositAmount);
+        WETH.safeApprove(address(boringVault), 2 * depositAmount);
+
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes32 messageHash = keccak256(
+            abi.encode(address(teller), block.chainid, address(this), address(WETH), depositAmount, deadline)
+        );
+        bytes32 ethSignedHash = MessageHashUtils.toEthSignedMessageHash(messageHash);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(signerKey, ethSignedHash);
+        bytes memory signature = abi.encodePacked(r, s, v);
+
+        // First deposit succeeds.
+        teller.deposit(DepositParams(WETH, depositAmount, 0, address(0)), referrer, ComplianceData(deadline, signature));
+
+        // Second deposit with same signature reverts.
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__ComplianceCheckFailed.selector
+            )
+        );
+        teller.deposit(DepositParams(WETH, depositAmount, 0, address(0)), referrer, ComplianceData(deadline, signature));
+    }
+
+    function testComplianceSignatureExpiredReverts() external {
+        uint256 signerKey = 0xBEEF;
+        address signer = vm.addr(signerKey);
+        teller.setComplianceSigner(signer);
+
+        uint256 depositAmount = 1e18;
+        deal(address(WETH), address(this), depositAmount);
+        WETH.safeApprove(address(boringVault), depositAmount);
+
+        // Set deadline in the past.
+        uint256 deadline = block.timestamp - 1;
+        bytes32 messageHash = keccak256(
+            abi.encode(address(teller), block.chainid, address(this), address(WETH), depositAmount, deadline)
+        );
+        bytes32 ethSignedHash = MessageHashUtils.toEthSignedMessageHash(messageHash);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(signerKey, ethSignedHash);
+        bytes memory signature = abi.encodePacked(r, s, v);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__ComplianceCheckFailed.selector
+            )
+        );
+        teller.deposit(DepositParams(WETH, depositAmount, 0, address(0)), referrer, ComplianceData(deadline, signature));
+    }
+
+    function testComplianceWindowExceededReverts() external {
+        uint256 signerKey = 0xBEEF;
+        address signer = vm.addr(signerKey);
+        teller.setComplianceSigner(signer);
+
+        // Set a 1-hour compliance window (relative duration, not absolute timestamp).
+        uint96 window = 1 hours;
+        teller.setComplianceWindow(window);
+
+        uint256 depositAmount = 1e18;
+        deal(address(WETH), address(this), depositAmount);
+        WETH.safeApprove(address(boringVault), depositAmount);
+
+        // Use a deadline that exceeds block.timestamp + window.
+        uint256 deadline = block.timestamp + uint256(window) + 1;
+        bytes32 messageHash = keccak256(
+            abi.encode(address(teller), block.chainid, address(this), address(WETH), depositAmount, deadline)
+        );
+        bytes32 ethSignedHash = MessageHashUtils.toEthSignedMessageHash(messageHash);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(signerKey, ethSignedHash);
+        bytes memory signature = abi.encodePacked(r, s, v);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                TellerWithMultiAssetSupport.TellerWithMultiAssetSupport__ComplianceCheckFailed.selector
+            )
+        );
+        teller.deposit(DepositParams(WETH, depositAmount, 0, address(0)), referrer, ComplianceData(deadline, signature));
+    }
+
+    function testComplianceWindowRelativeNotAbsolute() external {
+        // Prove that complianceWindow is treated as a relative duration, not an absolute timestamp.
+        // If someone mistakenly sets window = 604800 (7 days in seconds), it should allow
+        // deadlines up to block.timestamp + 604800, NOT treat 604800 as a Unix timestamp.
+        uint256 signerKey = 0xBEEF;
+        address signer = vm.addr(signerKey);
+        teller.setComplianceSigner(signer);
+
+        uint96 sevenDays = 7 days;
+        teller.setComplianceWindow(sevenDays);
+
+        uint256 depositAmount = 1e18;
+        deal(address(WETH), address(this), depositAmount);
+        WETH.safeApprove(address(boringVault), depositAmount);
+
+        // A deadline 6 days from now should succeed (within the 7-day window).
+        uint256 deadline = block.timestamp + 6 days;
+        bytes32 messageHash = keccak256(
+            abi.encode(address(teller), block.chainid, address(this), address(WETH), depositAmount, deadline)
+        );
+        bytes32 ethSignedHash = MessageHashUtils.toEthSignedMessageHash(messageHash);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(signerKey, ethSignedHash);
+        bytes memory signature = abi.encodePacked(r, s, v);
+
+        // Should NOT revert -- deadline is within the window.
+        teller.deposit(DepositParams(WETH, depositAmount, 0, address(0)), referrer, ComplianceData(deadline, signature));
+    }
+
+    function testComplianceWindowSmallValueDoesNotBlockDeposits() external {
+        // Regression: if complianceWindow were treated as an absolute timestamp,
+        // setting it to a small value like 3600 (1 hour) would be interpreted as
+        // Unix timestamp 3600 (Jan 1, 1970 01:00 UTC), blocking ALL deposits
+        // because every modern deadline > 3600. With relative semantics, 3600
+        // means "deadline must be within 1 hour of now", which works correctly.
+        uint256 signerKey = 0xBEEF;
+        address signer = vm.addr(signerKey);
+        teller.setComplianceSigner(signer);
+
+        uint96 oneHour = 1 hours;
+        teller.setComplianceWindow(oneHour);
+
+        uint256 depositAmount = 1e18;
+        deal(address(WETH), address(this), depositAmount);
+        WETH.safeApprove(address(boringVault), depositAmount);
+
+        // Deadline 30 minutes from now -- well within the 1-hour window.
+        uint256 deadline = block.timestamp + 30 minutes;
+        bytes32 messageHash = keccak256(
+            abi.encode(address(teller), block.chainid, address(this), address(WETH), depositAmount, deadline)
+        );
+        bytes32 ethSignedHash = MessageHashUtils.toEthSignedMessageHash(messageHash);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(signerKey, ethSignedHash);
+        bytes memory signature = abi.encodePacked(r, s, v);
+
+        // Should succeed -- deadline is within the window.
+        teller.deposit(DepositParams(WETH, depositAmount, 0, address(0)), referrer, ComplianceData(deadline, signature));
+    }
+
+    function testComplianceDisabledWhenSignerIsZero() external {
+        // complianceSigner is address(0) by default, so compliance is disabled.
+        assertEq(teller.complianceSigner(), address(0), "Compliance signer should be zero by default");
+
+        uint256 depositAmount = 1e18;
+        deal(address(WETH), address(this), depositAmount);
+        WETH.safeApprove(address(boringVault), depositAmount);
+
+        // Deposit with empty compliance data succeeds when signer is zero.
+        uint256 shares = teller.deposit(DepositParams(WETH, depositAmount, 0, address(0)), referrer, ComplianceData(0, ""));
+        assertEq(shares, depositAmount, "Should have received expected shares with compliance disabled");
     }
 }

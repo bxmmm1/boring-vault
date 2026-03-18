@@ -11,42 +11,43 @@ import {AccountantWithRateProviders} from "src/base/Roles/AccountantWithRateProv
 import {FixedPointMathLib} from "@solmate/utils/FixedPointMathLib.sol";
 import {SafeTransferLib} from "@solmate/utils/SafeTransferLib.sol";
 import {BeforeTransferHook} from "src/interfaces/BeforeTransferHook.sol";
+import {IBufferHelper} from "src/interfaces/IBufferHelper.sol";
 import {Auth, Authority} from "@solmate/auth/Auth.sol";
 import {ReentrancyGuard} from "@solmate/utils/ReentrancyGuard.sol";
 import {IPausable} from "src/interfaces/IPausable.sol";
+import {TellerWithMultiAssetSupportLib, PrincipalCheckpoint} from "src/base/Roles/TellerWithMultiAssetSupportLib.sol";
+import {IncentivePool} from "src/base/IncentivePool.sol";
+
+struct DepositParams {
+    ERC20 depositAsset;
+    uint256 depositAmount;
+    uint256 minimumMint;
+    address to;
+}
+
+struct ComplianceData {
+    uint256 deadline;
+    bytes signature;
+}
+
+struct PermitData {
+    uint256 deadline;
+    uint8 v;
+    bytes32 r;
+    bytes32 s;
+}
+
+struct RewardData {
+    address pool;
+    uint256 cumulativeOwed;
+    uint256 deadline;
+    bytes signature;
+}
 
 contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuard, IPausable {
     using FixedPointMathLib for uint256;
     using SafeTransferLib for ERC20;
     using SafeTransferLib for WETH;
-
-    // ========================================= STRUCTS =========================================
-    /**
-     * @param allowDeposits bool indicating whether or not deposits are allowed for this asset.
-     * @param allowWithdraws bool indicating whether or not withdraws are allowed for this asset.
-     * @param sharePremium uint16 indicating the premium to apply to the shares minted.
-     *        where 40 represents a 40bps reduction in shares minted using this asset.
-     */
-    struct Asset {
-        bool allowDeposits;
-        bool allowWithdraws;
-        uint16 sharePremium;
-    }
-
-    /**
-     * @param denyFrom bool indicating whether or not the user is on the deny from list.
-     * @param denyTo bool indicating whether or not the user is on the deny to list.
-     * @param denyOperator bool indicating whether or not the user is on the deny operator list.
-     * @param permissionedOperator bool indicating whether or not the user is a permissioned operator, only applies when permissionedTransfers is true.
-     * @param shareUnlockTime uint256 indicating the time at which the shares will be unlocked.
-     */
-    struct BeforeTransferData {
-        bool denyFrom;
-        bool denyTo;
-        bool denyOperator;
-        bool permissionedOperator;
-        uint256 shareUnlockTime;
-    }
 
     // ========================================= CONSTANTS =========================================
 
@@ -60,18 +61,12 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
      */
     uint256 internal constant MAX_SHARE_LOCK_PERIOD = 3 days;
 
-    /**
-     * @notice The maximum possible share premium that can be set using `updateAssetData`.
-     * @dev 1,000 or 10%
-     */
-    uint16 internal constant MAX_SHARE_PREMIUM = 1_000;
-
     // ========================================= STATE =========================================
 
     /**
      * @notice Mapping ERC20s to their assetData.
      */
-    mapping(ERC20 => Asset) public assetData;
+    mapping(ERC20 => TellerWithMultiAssetSupportLib.Asset) public assetData;
 
     /**
      * @notice The deposit nonce used to map to a deposit hash.
@@ -92,11 +87,6 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
     bool public isPaused;
 
     /**
-     * @notice If true, only permissioned operators can transfer shares.
-     */
-    bool public permissionedTransfers;
-
-    /**
      * @notice The global deposit cap of the vault.
      * @dev If the cap is reached, no new deposits are accepted. No partial fills.
      */
@@ -110,7 +100,40 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
     /**
      * @notice Maps address to BeforeTransferData struct to check if shares are locked and if the address is on any allow or deny list.
      */
-    mapping(address => BeforeTransferData) public beforeTransferData;
+    mapping(address => TellerWithMultiAssetSupportLib.BeforeTransferData) public beforeTransferData;
+
+    /**
+     * @notice Maps ERC20 assets to their current buffer helpers.
+     */
+    mapping(ERC20 => TellerWithMultiAssetSupportLib.BufferHelpers) public currentBufferHelpers;
+
+    /**
+     * @notice Maps ERC20 assets to allowed buffer helpers.
+     */
+    mapping(ERC20 => mapping(IBufferHelper => bool)) public allowedBufferHelpers;
+
+    /**
+     * @notice The address that must sign compliance approvals for deposits.
+     * @dev If set to address(0), compliance verification is skipped (backward-compatible default).
+     */
+    address public complianceSigner;
+
+    /**
+     * @notice Maximum duration (in seconds) into the future that a compliance signature deadline may extend.
+     * @dev If set to 0, no cap is enforced. When non-zero, any compliance signature whose deadline exceeds
+     *      block.timestamp + complianceWindow will be rejected. Set this to a relative duration, e.g. 3600 for 1 hour.
+     */
+    uint96 public complianceWindow;
+
+    /**
+     * @notice Maps compliance signature hashes to used status.
+     */
+    mapping(bytes32 signatureHash => bool used) public usedComplianceSignatures;
+
+    /**
+     * @notice Per-user cumulative principal history in base-asset value.
+     */
+    mapping(address user => PrincipalCheckpoint[]) internal _principalHistory;
 
     //============================== ERRORS ===============================
 
@@ -127,15 +150,13 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
     error TellerWithMultiAssetSupport__DualDeposit();
     error TellerWithMultiAssetSupport__Paused();
     error TellerWithMultiAssetSupport__TransferDenied(address from, address to, address operator);
-    error TellerWithMultiAssetSupport__SharePremiumTooLarge();
-    error TellerWithMultiAssetSupport__CannotDepositNative();
     error TellerWithMultiAssetSupport__DepositExceedsCap();
-
+    error TellerWithMultiAssetSupport__ZeroRecipient();
+    error TellerWithMultiAssetSupport__ComplianceCheckFailed();
     //============================== EVENTS ===============================
 
     event Paused();
     event Unpaused();
-    event AssetDataUpdated(address indexed asset, bool allowDeposits, bool allowWithdraws, uint16 sharePremium);
     event Deposit(
         uint256 nonce,
         address indexed receiver,
@@ -150,27 +171,9 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
     event BulkWithdraw(address indexed asset, uint256 shareAmount);
     event Withdraw(address indexed asset, uint256 shareAmount);
     event DepositRefunded(uint256 indexed nonce, bytes32 depositHash, address indexed user);
-    event DenyFrom(address indexed user);
-    event DenyTo(address indexed user);
-    event DenyOperator(address indexed user);
-    event AllowFrom(address indexed user);
-    event AllowTo(address indexed user);
-    event AllowOperator(address indexed user);
-    event PermissionedTransfersSet(bool permissionedTransfers);
-    event AllowPermissionedOperator(address indexed operator);
-    event DenyPermissionedOperator(address indexed operator);
     event DepositCapSet(uint112 cap);
-
-    // =============================== MODIFIERS ===============================
-
-    /**
-     * @notice Reverts if the deposit asset is the native asset.
-     */
-    modifier revertOnNativeDeposit(address depositAsset) {
-        if (depositAsset == NATIVE) revert TellerWithMultiAssetSupport__CannotDepositNative();
-        _;
-    }
-
+    event ComplianceSignerSet(address indexed signer);
+    event ComplianceWindowSet(uint96 window);
     //============================== IMMUTABLES ===============================
 
     /**
@@ -200,7 +203,6 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
         ONE_SHARE = 10 ** vault.decimals();
         accountant = AccountantWithRateProviders(_accountant);
         nativeWrapper = WETH(payable(_weth));
-        permissionedTransfers = false;
     }
 
     // ========================================= ADMIN FUNCTIONS =========================================
@@ -232,9 +234,7 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
         external
         requiresAuth
     {
-        if (sharePremium > MAX_SHARE_PREMIUM) revert TellerWithMultiAssetSupport__SharePremiumTooLarge();
-        assetData[asset] = Asset(allowDeposits, allowWithdraws, sharePremium);
-        emit AssetDataUpdated(address(asset), allowDeposits, allowWithdraws, sharePremium);
+        TellerWithMultiAssetSupportLib.updateAssetData(assetData, asset, allowDeposits, allowWithdraws, sharePremium);
     }
 
     /**
@@ -256,12 +256,7 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
      * @dev Callable by OWNER_ROLE, and DENIER_ROLE.
      */
     function denyAll(address user) external requiresAuth {
-        beforeTransferData[user].denyFrom = true;
-        beforeTransferData[user].denyTo = true;
-        beforeTransferData[user].denyOperator = true;
-        emit DenyFrom(user);
-        emit DenyTo(user);
-        emit DenyOperator(user);
+        TellerWithMultiAssetSupportLib.denyAll(beforeTransferData, user);
     }
 
     /**
@@ -269,12 +264,7 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
      * @dev Callable by OWNER_ROLE, and DENIER_ROLE.
      */
     function allowAll(address user) external requiresAuth {
-        beforeTransferData[user].denyFrom = false;
-        beforeTransferData[user].denyTo = false;
-        beforeTransferData[user].denyOperator = false;
-        emit AllowFrom(user);
-        emit AllowTo(user);
-        emit AllowOperator(user);
+        TellerWithMultiAssetSupportLib.allowAll(beforeTransferData, user);
     }
 
     /**
@@ -282,8 +272,7 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
      * @dev Callable by OWNER_ROLE, and DENIER_ROLE.
      */
     function denyFrom(address user) external requiresAuth {
-        beforeTransferData[user].denyFrom = true;
-        emit DenyFrom(user);
+        TellerWithMultiAssetSupportLib.denyFrom(beforeTransferData, user);
     }
 
     /**
@@ -291,8 +280,7 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
      * @dev Callable by OWNER_ROLE, and DENIER_ROLE.
      */
     function allowFrom(address user) external requiresAuth {
-        beforeTransferData[user].denyFrom = false;
-        emit AllowFrom(user);
+        TellerWithMultiAssetSupportLib.allowFrom(beforeTransferData, user);
     }
 
     /**
@@ -300,8 +288,7 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
      * @dev Callable by OWNER_ROLE, and DENIER_ROLE.
      */
     function denyTo(address user) external requiresAuth {
-        beforeTransferData[user].denyTo = true;
-        emit DenyTo(user);
+        TellerWithMultiAssetSupportLib.denyTo(beforeTransferData, user);
     }
 
     /**
@@ -309,8 +296,7 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
      * @dev Callable by OWNER_ROLE, and DENIER_ROLE.
      */
     function allowTo(address user) external requiresAuth {
-        beforeTransferData[user].denyTo = false;
-        emit AllowTo(user);
+        TellerWithMultiAssetSupportLib.allowTo(beforeTransferData, user);
     }
 
     /**
@@ -318,8 +304,7 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
      * @dev Callable by OWNER_ROLE, and DENIER_ROLE.
      */
     function denyOperator(address user) external requiresAuth {
-        beforeTransferData[user].denyOperator = true;
-        emit DenyOperator(user);
+        TellerWithMultiAssetSupportLib.denyOperator(beforeTransferData, user);
     }
 
     /**
@@ -327,35 +312,7 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
      * @dev Callable by OWNER_ROLE, and DENIER_ROLE.
      */
     function allowOperator(address user) external requiresAuth {
-        beforeTransferData[user].denyOperator = false;
-        emit AllowOperator(user);
-    }
-
-    /**
-     * @notice Set the permissioned transfers flag.
-     * @dev Callable by OWNER_ROLE.
-     */
-    function setPermissionedTransfers(bool _permissionedTransfers) external requiresAuth {
-        permissionedTransfers = _permissionedTransfers;
-        emit PermissionedTransfersSet(_permissionedTransfers);
-    }
-
-    /**
-     * @notice Give permission to an operator to transfer shares when permissioned transfers flag is true.
-     * @dev Callable by OWNER_ROLE.
-     */
-    function allowPermissionedOperator(address operator) external requiresAuth {
-        beforeTransferData[operator].permissionedOperator = true;
-        emit AllowPermissionedOperator(operator);
-    }
-
-    /**
-     * @notice Revoke permission from an operator to transfer shares when permissioned transfers flag is true.
-     * @dev Callable by OWNER_ROLE, and DENIER_.
-     */
-    function denyPermissionedOperator(address operator) external requiresAuth {
-        beforeTransferData[operator].permissionedOperator = false;
-        emit DenyPermissionedOperator(operator);
+        TellerWithMultiAssetSupportLib.allowOperator(beforeTransferData, user);
     }
 
     /**
@@ -367,23 +324,91 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
         emit DepositCapSet(cap);
     }
 
+    /**
+     * @notice Updates the deposit buffer helper contract for a given asset.
+     * @param _asset The asset to update the buffer helper for.
+     * @param _depositBufferHelper The new deposit buffer helper contract address.
+     * @dev Only callable by authorized accounts. The helper must be allowlisted or zero address.
+     */
+    function setDepositBufferHelper(ERC20 _asset, IBufferHelper _depositBufferHelper) external requiresAuth {
+        TellerWithMultiAssetSupportLib.setDepositBufferHelper(
+            currentBufferHelpers, allowedBufferHelpers, _asset, _depositBufferHelper
+        );
+    }
+
+    /**
+     * @notice Updates the withdrawal buffer helper contract for a given asset.
+     * @param _asset The asset to update the buffer helper for.
+     * @param _withdrawBufferHelper The new withdrawal buffer helper contract address.
+     * @dev Only callable by authorized accounts. The helper must be allowlisted or zero address.
+     */
+    function setWithdrawBufferHelper(ERC20 _asset, IBufferHelper _withdrawBufferHelper) external requiresAuth {
+        TellerWithMultiAssetSupportLib.setWithdrawBufferHelper(
+            currentBufferHelpers, allowedBufferHelpers, _asset, _withdrawBufferHelper
+        );
+    }
+
+    /**
+     * @notice Allows a buffer helper to be used for a specific asset.
+     * @param _asset The asset to allow the buffer helper for.
+     * @param _bufferHelper The buffer helper contract address to allow.
+     */
+    function allowBufferHelper(ERC20 _asset, IBufferHelper _bufferHelper) external requiresAuth {
+        TellerWithMultiAssetSupportLib.allowBufferHelper(allowedBufferHelpers, _asset, _bufferHelper);
+    }
+
+    /**
+     * @notice Disallows a buffer helper from being used for a specific asset.
+     * @param _asset The asset to disallow the buffer helper for.
+     * @param _bufferHelper The buffer helper contract address to disallow.
+     */
+    function disallowBufferHelper(ERC20 _asset, IBufferHelper _bufferHelper) external requiresAuth {
+        TellerWithMultiAssetSupportLib.disallowBufferHelper(allowedBufferHelpers, _asset, _bufferHelper);
+    }
+
+    /**
+     * @notice Sets the compliance signer address for deposit verification.
+     * @dev Set to address(0) to disable compliance checks (default).
+     *      When rotating keys, do not reuse a previously active signer address.
+     *      Reusing a retired key would re-enable any unexpired signatures issued under that key.
+     * @param _complianceSigner The address of the compliance signer.
+     */
+    function setComplianceSigner(address _complianceSigner) external requiresAuth {
+        complianceSigner = _complianceSigner;
+        emit ComplianceSignerSet(_complianceSigner);
+    }
+
+    /**
+     * @notice Sets the maximum allowed window (in seconds) for compliance signature deadlines.
+     * @dev Set to 0 to disable the cap (default). When non-zero, compliance signatures must have
+     *      a deadline no later than block.timestamp + _complianceWindow.
+     *      Example: setComplianceWindow(3600) limits signatures to 1 hour into the future.
+     * @param _complianceWindow Duration in seconds. NOT an absolute timestamp.
+     */
+    function setComplianceWindow(uint96 _complianceWindow) external requiresAuth {
+        complianceWindow = _complianceWindow;
+        emit ComplianceWindowSet(_complianceWindow);
+    }
+
     // ========================================= BeforeTransferHook FUNCTIONS =========================================
 
     /**
      * @notice Implement beforeTransfer hook to check if shares are locked, or if `from`, `to`, or `operator` are denied in beforeTransferData.
-     * @notice If permissionedTransfers is true, then only operators on the allow list can transfer shares.
      * @notice If share lock period is set to zero, then users will be able to mint and transfer in the same tx.
      *         if this behavior is not desired then a share lock period of >=1 should be used.
      */
-    function beforeTransfer(address from, address to, address operator) public view virtual {
+    function beforeTransfer(address from, address to, address operator) public virtual {
         _handleDenyList(from, to, operator);
-
-        if (permissionedTransfers && !beforeTransferData[operator].permissionedOperator) {
-            revert TellerWithMultiAssetSupport__TransferDenied(from, to, operator);
-        }
 
         if (beforeTransferData[from].shareUnlockTime > block.timestamp) {
             revert TellerWithMultiAssetSupport__SharesAreLocked();
+        }
+
+        // Push timestamp-only checkpoints for actual share transfers (not withdrawals/bridges where to == address(0)).
+        // Off-chain reconciles principal movement from Transfer events and balanceOf.
+        if (to != address(0)) {
+            _checkpointTransfer(from);
+            _checkpointTransfer(to);
         }
     }
 
@@ -436,26 +461,20 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
         uint256 shareLockUpPeriodAtTimeOfDeposit,
         address referralAddress
     ) external requiresAuth {
-        if ((block.timestamp - depositTimestamp) >= shareLockUpPeriodAtTimeOfDeposit) {
-            // Shares are already unlocked, so we can not revert deposit.
-            revert TellerWithMultiAssetSupport__SharesAreUnLocked();
-        }
-        bytes32 depositHash = keccak256(
-            abi.encode(
-                receiver, depositAsset, depositAmount, shareAmount, depositTimestamp, shareLockUpPeriodAtTimeOfDeposit, referralAddress
-            )
+        TellerWithMultiAssetSupportLib.refundDeposit(
+            publicDepositHistory,
+            vault,
+            nativeWrapper,
+            nonce,
+            receiver,
+            depositAsset,
+            depositAmount,
+            shareAmount,
+            depositTimestamp,
+            shareLockUpPeriodAtTimeOfDeposit,
+            referralAddress
         );
-        if (publicDepositHistory[nonce] != depositHash) revert TellerWithMultiAssetSupport__BadDepositHash();
-
-        // Delete hash to prevent refund gas.
-        delete publicDepositHistory[nonce];
-
-        // If deposit used native asset, send user back wrapped native asset.
-        depositAsset = depositAsset == NATIVE ? address(nativeWrapper) : depositAsset;
-        // Burn shares and refund assets to receiver.
-        vault.exit(receiver, ERC20(depositAsset), depositAmount, receiver, shareAmount);
-
-        emit DepositRefunded(nonce, depositHash, receiver);
+        _checkpointPrincipal(receiver, shareAmount, false);
     }
 
     // ========================================= USER FUNCTIONS =========================================
@@ -464,7 +483,7 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
      * @notice Allows users to deposit into the BoringVault, if this contract is not paused.
      * @dev Publicly callable.
      */
-    function deposit(ERC20 depositAsset, uint256 depositAmount, uint256 minimumMint, address referralAddress)
+    function deposit(DepositParams calldata params, address referralAddress, ComplianceData calldata compliance)
         external
         payable
         virtual
@@ -472,7 +491,11 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
         nonReentrant
         returns (uint256 shares)
     {
-        Asset memory asset = _beforeDeposit(depositAsset);
+        ERC20 depositAsset = params.depositAsset;
+        uint256 depositAmount = params.depositAmount;
+        address to = params.to;
+        if (to == address(0)) revert TellerWithMultiAssetSupport__ZeroRecipient();
+        TellerWithMultiAssetSupportLib.Asset memory asset = _beforeDeposit(depositAsset);
 
         address from;
         if (address(depositAsset) == NATIVE) {
@@ -490,8 +513,10 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
             from = msg.sender;
         }
 
-        shares = _erc20Deposit(depositAsset, depositAmount, minimumMint, from, msg.sender, asset);
-        _afterPublicDeposit(msg.sender, depositAsset, depositAmount, shares, shareLockPeriod, referralAddress);
+        _verifyComplianceSignature(to, depositAsset, depositAmount, compliance);
+        shares = _erc20Deposit(depositAsset, depositAmount, params.minimumMint, from, to, asset);
+        _checkpointPrincipal(to, shares, true);
+        _afterPublicDeposit(to, depositAsset, depositAmount, shares, shareLockPeriod, referralAddress);
     }
 
     /**
@@ -499,28 +524,21 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
      * @dev Publicly callable.
      */
     function depositWithPermit(
-        ERC20 depositAsset,
-        uint256 depositAmount,
-        uint256 minimumMint,
-        uint256 deadline,
-        uint8 v,
-        bytes32 r,
-        bytes32 s,
-        address referralAddress
-    )
-        external
-        virtual
-        requiresAuth
-        nonReentrant
-        revertOnNativeDeposit(address(depositAsset))
-        returns (uint256 shares)
-    {
-        Asset memory asset = _beforeDeposit(depositAsset);
+        DepositParams calldata params,
+        PermitData calldata permit,
+        address referralAddress,
+        ComplianceData calldata compliance
+    ) external virtual requiresAuth nonReentrant returns (uint256 shares) {
+        address to = params.to;
+        if (to == address(0)) revert TellerWithMultiAssetSupport__ZeroRecipient();
+        _verifyComplianceSignature(to, params.depositAsset, params.depositAmount, compliance);
+        TellerWithMultiAssetSupportLib.Asset memory asset = _beforeDeposit(params.depositAsset);
 
-        _handlePermit(depositAsset, depositAmount, deadline, v, r, s);
+        _handlePermit(params.depositAsset, params.depositAmount, permit);
 
-        shares = _erc20Deposit(depositAsset, depositAmount, minimumMint, msg.sender, msg.sender, asset);
-        _afterPublicDeposit(msg.sender, depositAsset, depositAmount, shares, shareLockPeriod, referralAddress);
+        shares = _erc20Deposit(params.depositAsset, params.depositAmount, params.minimumMint, msg.sender, to, asset);
+        _checkpointPrincipal(to, shares, true);
+        _afterPublicDeposit(to, params.depositAsset, params.depositAmount, shares, shareLockPeriod, referralAddress);
     }
 
     /**
@@ -535,7 +553,7 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
         nonReentrant
         returns (uint256 shares)
     {
-        Asset memory asset = _beforeDeposit(depositAsset);
+        TellerWithMultiAssetSupportLib.Asset memory asset = _beforeDeposit(depositAsset);
 
         shares = _erc20Deposit(depositAsset, depositAmount, minimumMint, msg.sender, to, asset);
         emit BulkDeposit(address(depositAsset), depositAmount);
@@ -572,6 +590,31 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
         emit Withdraw(address(withdrawAsset), shareAmount);
     }
 
+    /**
+     * @notice Allows withdrawals from this contract with rewards.
+     * @dev Either public or disabled depending on configuration.
+     */
+    function withdrawWithRewards(
+        ERC20 withdrawAsset,
+        uint256 shareAmount,
+        uint256 minimumAssets,
+        address to,
+        RewardData[] calldata rewards
+    ) external virtual requiresAuth nonReentrant returns (uint256 assetsOut) {
+        beforeTransfer(msg.sender, address(0), msg.sender);
+        assetsOut = _withdraw(withdrawAsset, shareAmount, minimumAssets, to);
+        _processRewards(rewards, msg.sender);
+        emit Withdraw(address(withdrawAsset), shareAmount);
+    }
+
+    /**
+     * @notice Allows rewards to be claimed from this contract.
+     * @dev Either public or disabled depending on configuration.
+     */
+    function claimRewards(RewardData[] calldata rewards) external virtual requiresAuth nonReentrant {
+        _processRewards(rewards, msg.sender);
+    }
+
     // ========================================= INTERNAL HELPER FUNCTIONS =========================================
 
     /**
@@ -583,7 +626,7 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
         uint256 minimumMint,
         address from,
         address to,
-        Asset memory asset
+        TellerWithMultiAssetSupportLib.Asset memory asset
     ) internal virtual returns (uint256 shares) {
         _handleDenyList(from, to, msg.sender);
         uint112 cap = depositCap;
@@ -601,9 +644,13 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
     /**
      * @notice Implements a common ERC20 withdraw from BoringVault.
      */
-    function _withdraw(ERC20 withdrawAsset, uint256 shareAmount, uint256 minimumAssets, address to) internal virtual returns (uint256 assetsOut) {
+    function _withdraw(ERC20 withdrawAsset, uint256 shareAmount, uint256 minimumAssets, address to)
+        internal
+        virtual
+        returns (uint256 assetsOut)
+    {
         if (isPaused) revert TellerWithMultiAssetSupport__Paused();
-        Asset memory asset = assetData[withdrawAsset];
+        TellerWithMultiAssetSupportLib.Asset memory asset = assetData[withdrawAsset];
         if (!asset.allowWithdraws) revert TellerWithMultiAssetSupport__AssetNotSupported();
 
         if (shareAmount == 0) revert TellerWithMultiAssetSupport__ZeroShares();
@@ -611,12 +658,38 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
         if (assetsOut < minimumAssets) revert TellerWithMultiAssetSupport__MinimumAssetsNotMet();
         _beforeWithdraw(withdrawAsset, assetsOut);
         vault.exit(to, withdrawAsset, assetsOut, msg.sender, shareAmount);
+        _checkpointPrincipal(msg.sender, shareAmount, false);
+    }
+
+    /**
+     * @notice Verify compliance signature for a deposit if complianceSigner is set.
+     */
+    function _verifyComplianceSignature(
+        address depositor,
+        ERC20 depositAsset,
+        uint256 depositAmount,
+        ComplianceData calldata compliance
+    ) internal {
+        TellerWithMultiAssetSupportLib.verifyDepositCompliance(
+            usedComplianceSignatures,
+            complianceSigner,
+            complianceWindow,
+            depositor,
+            address(depositAsset),
+            depositAmount,
+            compliance.deadline,
+            compliance.signature
+        );
     }
 
     /**
      * @notice Handle pre-deposit checks.
      */
-    function _beforeDeposit(ERC20 depositAsset) internal view returns (Asset memory asset) {
+    function _beforeDeposit(ERC20 depositAsset)
+        internal
+        view
+        returns (TellerWithMultiAssetSupportLib.Asset memory asset)
+    {
         if (isPaused) revert TellerWithMultiAssetSupport__Paused();
         asset = assetData[depositAsset];
         if (!asset.allowDeposits) revert TellerWithMultiAssetSupport__AssetNotSupported();
@@ -637,21 +710,32 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
         uint256 nonce = ++depositNonce;
         // Only set share unlock time and history if share lock period is greater than 0.
         if (currentShareLockPeriod > 0) {
-            beforeTransferData[user].shareUnlockTime = block.timestamp + currentShareLockPeriod;
+            beforeTransferData[user].shareUnlockTime = uint64(block.timestamp + currentShareLockPeriod);
             publicDepositHistory[nonce] = keccak256(
-                abi.encode(user, depositAsset, depositAmount, shares, block.timestamp, currentShareLockPeriod, referralAddress)
+                abi.encode(
+                    user, depositAsset, depositAmount, shares, block.timestamp, currentShareLockPeriod, referralAddress
+                )
             );
         }
-        emit Deposit(nonce, user, address(depositAsset), depositAmount, shares, block.timestamp, currentShareLockPeriod, referralAddress);
+        emit Deposit(
+            nonce,
+            user,
+            address(depositAsset),
+            depositAmount,
+            shares,
+            block.timestamp,
+            currentShareLockPeriod,
+            referralAddress
+        );
     }
 
     /**
      * @notice Handle permit logic.
      */
-    function _handlePermit(ERC20 depositAsset, uint256 depositAmount, uint256 deadline, uint8 v, bytes32 r, bytes32 s)
-        internal
-    {
-        try depositAsset.permit(msg.sender, address(vault), depositAmount, deadline, v, r, s) {}
+    function _handlePermit(ERC20 depositAsset, uint256 depositAmount, PermitData calldata permit) internal {
+        try depositAsset.permit(
+            msg.sender, address(vault), depositAmount, permit.deadline, permit.v, permit.r, permit.s
+        ) {}
         catch {
             if (depositAsset.allowance(msg.sender, address(vault)) < depositAmount) {
                 revert TellerWithMultiAssetSupport__PermitFailedAndAllowanceTooLow();
@@ -660,27 +744,85 @@ contract TellerWithMultiAssetSupport is Auth, BeforeTransferHook, ReentrancyGuar
     }
 
     /**
-     * @notice Hook that is called after a deposit operation.
-     * @dev Can be overridden by child contracts to implement custom post-deposit logic.
+     * @notice Appends a principal checkpoint for a user on deposit or withdrawal.
+     * @dev Uses getRateSafe() (base-denominated rate) instead of getRateInQuoteSafe(asset) to ensure
+     *      principal is always tracked in base asset units regardless of which asset is deposited or withdrawn.
+     * @dev Rounding is intentionally asymmetric to be conservative against the user:
+     *      - Deposits round DOWN: records slightly less principal, meaning fewer incentive rewards earned.
+     *      - Withdrawals round UP: records slightly more withdrawn, preventing dust accumulation
+     *        that would otherwise create phantom principal over repeated deposit/withdraw cycles.
+     * @dev Cumulative deposits and withdrawals are stored as uint104, which caps at ~2.03e31.
+     *      For an 18-decimal token this is ~20.3 trillion units. If a single user's cumulative
+     *      volume exceeds this limit, SafeCast.toUint104 will revert permanently for that user.
+     *      This is acceptable for virtually all real-world vaults.
+     */
+    function _checkpointPrincipal(address user, uint256 shares, bool isDeposit) internal virtual {
+        TellerWithMultiAssetSupportLib.checkpointPrincipal(
+            _principalHistory, accountant.getRateSafe(), ONE_SHARE, user, shares, isDeposit
+        );
+    }
+
+    /**
+     * @notice Pushes a timestamp-only checkpoint for a user on share transfer.
+     * @dev Copies the last deposits/withdrawals values with a new timestamp so the off-chain
+     *      reward system can detect position changes and reconcile via Transfer events.
+     *      If the most recent entry is itself a transfer checkpoint (same cumulative values
+     *      as the entry before it), overwrites its timestamp instead of pushing to bound array growth.
+     */
+    function _checkpointTransfer(address user) internal {
+        TellerWithMultiAssetSupportLib.checkpointTransfer(_principalHistory, user);
+    }
+
+    function _processRewards(RewardData[] calldata rewards, address user) internal {
+        for (uint256 i; i < rewards.length; ++i) {
+            IncentivePool(rewards[i].pool)
+                .processRewards(user, rewards[i].cumulativeOwed, rewards[i].deadline, rewards[i].signature);
+        }
+    }
+
+    /**
+     * @notice Executes buffer management after a deposit operation.
+     * @dev If a deposit buffer helper is configured for the asset, it retrieves management calls
+     * and executes them through the vault's manage function.
      * @param depositAsset The ERC20 token that was deposited.
      * @param assetAmount The amount of the asset that was deposited.
      */
-    function _afterDeposit(ERC20 depositAsset, uint256 assetAmount) internal virtual {}
+    function _afterDeposit(ERC20 depositAsset, uint256 assetAmount) internal virtual {
+        if (address(currentBufferHelpers[depositAsset].depositBufferHelper) != address(0)) {
+            (address[] memory targets, bytes[] memory data, uint256[] memory values) = currentBufferHelpers[depositAsset].depositBufferHelper
+                .getDepositManageCall(address(depositAsset), assetAmount);
+            vault.manage(targets, data, values);
+        }
+    }
 
     /**
-     * @notice Hook that is called before a withdrawal operation.
-     * @dev Can be overridden by child contracts to implement custom pre-withdrawal logic.
+     * @notice Executes buffer management before a withdrawal operation.
+     * @dev If a withdraw buffer helper is configured for the asset, it retrieves management calls
+     * and executes them through the vault's manage function.
      * @param withdrawAsset The ERC20 token that will be withdrawn.
      * @param assetAmount The amount of the asset that will be withdrawn.
      */
-    function _beforeWithdraw(ERC20 withdrawAsset, uint256 assetAmount) internal virtual {}
+    function _beforeWithdraw(ERC20 withdrawAsset, uint256 assetAmount) internal virtual {
+        if (address(currentBufferHelpers[withdrawAsset].withdrawBufferHelper) != address(0)) {
+            (address[] memory targets, bytes[] memory data, uint256[] memory values) = currentBufferHelpers[withdrawAsset].withdrawBufferHelper
+                .getWithdrawManageCall(address(withdrawAsset), assetAmount);
+            vault.manage(targets, data, values);
+        }
+    }
 
     // ========================================= VIEW FUNCTIONS =========================================
+
+    /**
+     * @notice Returns the full principal checkpoint history for a user.
+     */
+    function getPrincipalHistory(address user) external view returns (PrincipalCheckpoint[] memory) {
+        return _principalHistory[user];
+    }
 
     /**
      * @notice Returns the version of the contract.
      */
     function version() public pure virtual returns (string memory) {
-        return "Base V0.1";
+        return "Base V0.2";
     }
 }
